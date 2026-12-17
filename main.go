@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -600,6 +601,112 @@ func clientArgs(email, password string, server bool) []string {
 	return args
 }
 
+// ---------- virtual display ----------
+
+// Wine's console host (conhost.exe) waits for a display. On a machine without one, nothing that has a console (wineboot, the game with -log)
+// ever starts: with GE-Proton11-12 "proton run wineboot -u" ran for minutes at 0% CPU without a display and takes 7 s with one. A server
+// started on such a machine therefore gets a private Xvfb, which is stopped with the launcher.
+
+func envValue(env []string, key string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], key+"=") {
+			return env[i][len(key)+1:]
+		}
+	}
+	return ""
+}
+
+func withoutEnv(env []string, keys ...string) []string {
+	var out []string
+outer:
+	for _, e := range env {
+		for _, k := range keys {
+			if strings.HasPrefix(e, k+"=") {
+				continue outer
+			}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// socketAnswers reports whether something listens on the unix socket.
+func socketAnswers(path string) bool {
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// hasDisplay reports whether a Wayland or X11 display of the environment can be connected to.
+func hasDisplay(env []string) bool {
+	if w := envValue(env, "WAYLAND_DISPLAY"); w != "" {
+		if !filepath.IsAbs(w) {
+			w = filepath.Join(envValue(env, "XDG_RUNTIME_DIR"), w)
+		}
+		if socketAnswers(w) {
+			return true
+		}
+	}
+	d := envValue(env, "DISPLAY")
+	if d == "" {
+		return false
+	}
+	if !strings.HasPrefix(d, ":") {
+		return true // an X server on another machine, which can't be checked from here
+	}
+	return socketAnswers("/tmp/.X11-unix/X" + strings.SplitN(strings.TrimPrefix(d, ":"), ".", 2)[0])
+}
+
+// startVirtualDisplay starts an Xvfb on a free display number (Xvfb picks it and reports it through -displayfd, so launchers
+// started at the same time do not collide) and returns it as DISPLAY's value, like ":2".
+func startVirtualDisplay() (string, error) {
+	xvfb, err := exec.LookPath("Xvfb")
+	if err != nil {
+		return "", fmt.Errorf("Xvfb is not installed (Arch: xorg-server-xvfb, Debian/Ubuntu: xvfb)")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+
+	cmd := exec.Command(xvfb, "-displayfd", "3", "-screen", "0", "1280x720x24", "-nolisten", "tcp")
+	cmd.ExtraFiles = []*os.File{w}
+	if f, err := os.OpenFile(filepath.Join(dataDir(), "xvfb.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+		defer f.Close()
+		cmd.Stdout, cmd.Stderr = f, f
+	}
+	err = startTracked(cmd, true)
+	w.Close()
+	if err != nil {
+		return "", err
+	}
+
+	type result struct {
+		line string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(r).ReadString('\n')
+		got <- result{strings.TrimSpace(line), err}
+	}()
+	go cmd.Wait() // no zombie if it dies
+
+	select {
+	case res := <-got:
+		if _, err := strconv.Atoi(res.line); err != nil {
+			return "", fmt.Errorf("Xvfb exited before it was ready (see %s)", filepath.Join(dataDir(), "xvfb.log"))
+		}
+		return ":" + res.line, nil
+	case <-time.After(15 * time.Second):
+		return "", fmt.Errorf("Xvfb did not become ready in 15 s")
+	}
+}
+
 // ---------- late injection ----------
 
 func ensureLateInjector() (string, error) {
@@ -838,6 +945,7 @@ func main() {
 	serverDLL := flag.String("server-dll", "", "experimental game server DLL, e.g. Project Reboot")
 	helpers := flag.Bool("helpers", false, "start suspended FortniteLauncher/EAC helper processes")
 	noPatch := flag.Bool("no-patch-headless", false, "server mode: don't patch the shipping exe to start headless")
+	noVirtualDisplay := flag.Bool("no-virtual-display", false, "server mode: don't start a virtual display (Xvfb) when the machine has none")
 	unpatch := flag.Bool("unpatch-headless", false, "restore the shipping exe from its .bak (made by the headless patch) and exit")
 	debug := flag.Bool("debug", false, "enable Proton log (+loaddll) in "+dataDir())
 	flag.Usage = func() {
@@ -944,6 +1052,18 @@ func main() {
 		env = append(env, "PROTON_LOG=1", "PROTON_LOG_DIR="+dataDir())
 	} else if os.Getenv("WINEDEBUG") == "" {
 		env = append(env, "WINEDEBUG=-all")
+	}
+
+	// a machine without a display (a headless server) gets a virtual one, see startVirtualDisplay
+	if *server && !*noVirtualDisplay && !hasDisplay(env) {
+		if d, err := startVirtualDisplay(); err != nil {
+			fmt.Fprintln(os.Stderr, "Warning: there is no display and no virtual one could be started:", err, "\nWine can hang on startup without one.")
+			logf("virtual display: ERROR: %v", err)
+		} else {
+			env = append(withoutEnv(env, "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"), "DISPLAY="+d)
+			fmt.Println("No display found, using a virtual one:", d)
+			logf("virtual display: no usable display, using Xvfb on %s", d)
+		}
 	}
 
 	// create the prefix once, before anything else touches it
